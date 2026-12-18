@@ -2,7 +2,7 @@
 
 Quiet, versioned save backups for your PC games.
 
-> Screenshot: ![Save-Reaper](https://iili.io/oRT5m7f.png)
+> Screenshot: ![Save-Reaper](https://iili.io/oRTMFEl.png)
 
 ## What it does
 
