@@ -1,5 +1,4 @@
 /target
-# your own games list and backups, never commit these
 /data/
 /backups/
 *.log
