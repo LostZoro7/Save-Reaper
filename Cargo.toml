@@ -2,6 +2,9 @@
 name = "save-reaper"
 version = "0.1.0"
 edition = "2021"
+description = "Versioned backups for PC game saves"
+license = "GPL-3.0-only"
+repository = "https://github.com/LostZoro7/SaveReaper"
 
 [[bin]]
 name = "SaveReaper"
