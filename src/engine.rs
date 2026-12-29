@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, error::Error, fs, io, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, HashMap}, error::Error, fs, io, path::{Path, PathBuf}, sync::{Mutex, OnceLock}, time::SystemTime};
 use walkdir::WalkDir;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
@@ -14,14 +14,17 @@ pub struct Game {
     pub items: Vec<String>,
     #[serde(default)]
     pub skip_auto: bool,
+    /// Extra folders backed up and restored together with the main one.
+    #[serde(default)]
+    pub extra: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-pub struct Config { pub dest: String, pub keep: usize, pub games: Vec<Game>, pub every: u32, pub days: bool, pub minutes: bool, pub task_exe: String, pub close_mode: i32 }
+pub struct Config { pub dest: String, pub keep: usize, pub games: Vec<Game>, pub every: u32, pub days: bool, pub minutes: bool, pub task_exe: String, pub close_mode: i32, pub sort_key: i32, pub sort_desc: bool }
 
 impl Default for Config {
-    fn default() -> Self { Config { dest: "backups".into(), keep: 10, games: vec![], every: 0, days: false, minutes: false, task_exe: String::new(), close_mode: 2 } }
+    fn default() -> Self { Config { dest: "Backups".into(), keep: 10, games: vec![], every: 0, days: false, minutes: false, task_exe: String::new(), close_mode: 2, sort_key: 0, sort_desc: false } }
 }
 
 /// Folder of the exe, so everything travels with the app.
@@ -67,12 +70,18 @@ pub fn versions(c: &Config, g: &Game) -> Vec<String> {
 }
 
 /// Current save files, keyed by their path inside the game's folder.
+/// Stable folder name used inside the zip for an extra location.
+fn loc_id(path: &str) -> String {
+    let norm = path.to_lowercase().replace('\\', "/");
+    format!("__loc_{}", &blake3::hash(norm.trim_end_matches('/').as_bytes()).to_hex()[..8])
+}
+
 pub fn collect(g: &Game) -> Res<BTreeMap<String, PathBuf>> {
     let base = Path::new(&g.path);
     let skip = base.components().count();
     let options = glob::MatchOptions { case_sensitive: false, ..Default::default() };
     let mut starts = vec![];
-    if g.items.is_empty() { starts.push(base.to_path_buf()); }
+    if g.items.is_empty() && base.is_dir() { starts.push(base.to_path_buf()); }
     for pattern in &g.items {
         for found in glob::glob_with(pattern, options)? { starts.push(found?); }
     }
@@ -83,6 +92,18 @@ pub fn collect(g: &Game) -> Res<BTreeMap<String, PathBuf>> {
             if entry.file_type().is_file() {
                 let rel: PathBuf = entry.path().components().skip(skip).collect();
                 files.insert(rel.to_string_lossy().replace('\\', "/"), entry.into_path());
+            }
+        }
+    }
+    for extra in &g.extra {
+        let root = Path::new(extra);
+        if extra.trim().is_empty() || !root.is_dir() { continue; }
+        let (id, skip) = (loc_id(extra), root.components().count());
+        for entry in WalkDir::new(root) {
+            let entry = entry?;
+            if entry.file_type().is_file() {
+                let rel: PathBuf = entry.path().components().skip(skip).collect();
+                files.insert(format!("{id}/{}", rel.to_string_lossy().replace('\\', "/")), entry.into_path());
             }
         }
     }
@@ -115,7 +136,9 @@ fn make(c: &Config, g: &Game, tag: &str) -> Res<bool> {
         .compression_method(CompressionMethod::Deflated)
         .large_file(true);
     for (rel, path) in &files {
-        zip.start_file(rel.as_str(), opts)?;
+        let mut o = opts.clone();
+        if let Some(t) = zip_time(path) { o = o.last_modified_time(t); }
+        zip.start_file(rel.as_str(), o)?;
         io::copy(&mut fs::File::open(path)?, &mut zip)?;
     }
     zip.finish()?;
@@ -125,6 +148,7 @@ fn make(c: &Config, g: &Game, tag: &str) -> Res<bool> {
 
 pub fn backup(c: &Config, g: &Game) -> Res<bool> {
     let made = make(c, g, "")?;
+    let _ = write_info(c, g);
     for old in versions(c, g).into_iter().skip(c.keep.max(1)) {
         fs::remove_file(folder(c, g).join(old))?;
     }
@@ -140,16 +164,104 @@ pub fn backup_all(c: &Config) -> String {
 }
 
 /// Saves the current files first, then extracts the chosen version over them.
-pub fn restore(c: &Config, g: &Game, version: &str) -> Res<()> {
+pub fn restore(c: &Config, g: &Game, version: &str) -> Res<usize> {
     let mut zip = ZipArchive::new(fs::File::open(folder(c, g).join(version))?)?;
     let dest = Path::new(&g.path);
-    if dest.exists() && !collect(g)?.is_empty() { make(c, g, "_before-restore")?; }
+    if !collect(g)?.is_empty() { make(c, g, "_before-restore")?; }
+    let mut skipped = 0;
     for i in 0..zip.len() {
         let mut item = zip.by_index(i)?;
         let rel = item.enclosed_name().ok_or("unsafe path in zip")?;
-        let out = dest.join(rel);
+        // Extra locations are stored under "__loc_<id>/".
+        let mut parts = rel.components();
+        let first = parts.next().map(|p| p.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+        let out = if first.starts_with("__loc_") {
+            match g.extra.iter().find(|x| loc_id(x) == first) {
+                Some(root) => Path::new(root).join(parts.as_path()),
+                None => { skipped += 1; continue; }
+            }
+        } else {
+            dest.join(&rel)
+        };
         if let Some(parent) = out.parent() { fs::create_dir_all(parent)?; }
-        io::copy(&mut item, &mut fs::File::create(out)?)?;
+        let stamp: Option<zip::DateTime> = item.last_modified().into();
+        let mut file = fs::File::create(out)?;
+        io::copy(&mut item, &mut file)?;
+        if let Some(t) = stamp.and_then(system_time) { let _ = file.set_modified(t); }
     }
+    Ok(skipped)
+}
+
+/// A file's modified time in the form zip stores it (local time).
+fn zip_time(path: &Path) -> Option<zip::DateTime> {
+    use chrono::{Datelike, Timelike};
+    let t: chrono::DateTime<chrono::Local> = fs::metadata(path).ok()?.modified().ok()?.into();
+    zip::DateTime::from_date_and_time(
+        t.year().try_into().ok()?, t.month() as u8, t.day() as u8,
+        t.hour() as u8, t.minute() as u8, t.second() as u8,
+    ).ok()
+}
+
+fn system_time(d: zip::DateTime) -> Option<SystemTime> {
+    use chrono::TimeZone;
+    // Older backups stored 1980 as a placeholder; do not apply that.
+    if d.year() < 1990 { return None; }
+    chrono::Local
+        .with_ymd_and_hms(d.year() as i32, d.month() as u32, d.day() as u32, d.hour() as u32, d.minute() as u32, d.second() as u32)
+        .single()
+        .map(Into::into)
+}
+
+/// Newest save-file date stored in one backup, as "YYYY-MM-DD HH:MM". None for old backups without real dates.
+pub fn saves_changed(c: &Config, g: &Game, version: &str) -> Option<String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
+    let key = folder(c, g).join(version);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().ok()?.get(&key) { return hit.clone(); }
+    let found = (|| {
+        let mut zip = ZipArchive::new(fs::File::open(&key).ok()?).ok()?;
+        let mut newest: Option<(u16, u8, u8, u8, u8, u8)> = None;
+        for i in 0..zip.len() {
+            let entry = zip.by_index_raw(i).ok()?;
+            let d: Option<zip::DateTime> = entry.last_modified().into();
+            let Some(d) = d else { continue };
+            if d.year() < 1990 { continue; }
+            let stamp = (d.year(), d.month(), d.day(), d.hour(), d.minute(), d.second());
+            if newest.map_or(true, |n| stamp > n) { newest = Some(stamp); }
+        }
+        newest.map(|(y, mo, d, h, mi, _)| format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}"))
+    })();
+    cache.lock().ok()?.insert(key, found.clone());
+    found
+}
+
+/// Writes "<game>_Info.txt" next to the zips so the save location is never a mystery.
+fn write_info(c: &Config, g: &Game) -> Res<()> {
+    use chrono::{DateTime, Local};
+    let show = |s: &str| s.replace("[[]", "[").replace("[]]", "]").replace("[*]", "*").replace("[?]", "?").replace('/', "\\");
+    let files = collect(g).unwrap_or_default();
+    let newest = files.values().filter_map(|p| fs::metadata(p).ok()?.modified().ok()).max()
+        .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let list = versions(c, g);
+    let latest = list.first().and_then(|v| v.get(..16))
+        .map(|v| format!("{} {}", &v[..10], v[11..].replace('-', ":")))
+        .unwrap_or_else(|| "none yet".into());
+    let mut text = format!("Game: {}\r\n\r\nSave location:\r\n  {}\r\n", g.name, show(&g.path));
+    if !g.items.is_empty() {
+        text.push_str("\r\nBacked up from:\r\n");
+        for item in &g.items { text.push_str(&format!("  {}\r\n", show(item))); }
+    }
+    if !g.extra.is_empty() {
+        text.push_str("\r\nExtra locations (also backed up):\r\n");
+        for x in &g.extra { text.push_str(&format!("  {}\r\n", show(x))); }
+    }
+    text.push_str(&format!(
+        "\r\nFiles in the save: {}\r\nSaves last changed (last played): {newest}\r\nLatest backup: {latest}\r\nBackups kept: {}\r\n\r\n\
+         To restore: open Save Reaper, click this game, pick a version and choose Restore selected.\r\n\
+         Or unzip a backup into the save location above.\r\n",
+        files.len(), list.len()
+    ));
+    fs::write(folder(c, g).join(format!("{}_Info.txt", safe(&g.name))), text)?;
     Ok(())
 }
