@@ -9,7 +9,10 @@ struct Entry {
     files: Option<BTreeMap<String, Rule>>,
     #[serde(rename = "installDir")]
     dirs: Option<BTreeMap<String, serde_yaml_ng::Value>>,
+    steam: Option<SteamRef>,
 }
+#[derive(Deserialize)]
+struct SteamRef { id: Option<u64> }
 #[derive(Deserialize)]
 struct Rule {
     #[serde(default)] tags: Vec<String>,
@@ -144,8 +147,64 @@ pub fn scan() -> Res<Vec<Game>> {
         }
         for (i, (path, items)) in groups.into_values().enumerate() {
             let name = if i == 0 { name.clone() } else { format!("{name} ({})", i + 1) };
-            found.push(Game { name, path: path.to_string_lossy().into_owned(), items, skip_auto: false });
+            found.push(Game { name, path: path.to_string_lossy().into_owned(), items, skip_auto: false, extra: vec![] });
         }
     }
     Ok(found)
+}
+
+/// Save folders used by common game emulators. Each holds one subfolder per game.
+/// The flag says whether subfolders are Steam app IDs (true) or plain game names (false).
+fn emulator_roots() -> Vec<(String, bool)> {
+    let env = |v: &str| std::env::var(v).unwrap_or_default().replace('\\', "/");
+    let (appdata, public) = (env("APPDATA"), env("PUBLIC"));
+    vec![
+        (format!("{appdata}/.1911"), false),
+        (format!("{appdata}/EMPRESS"), true),
+        (format!("{appdata}/HOODLUM"), true),
+        (format!("{appdata}/CODEX"), true),
+        (format!("{appdata}/Steam/CODEX"), true),
+        (format!("{appdata}/Steam/RUNE"), true),
+        (format!("{appdata}/GSE Saves"), true),
+        (format!("{appdata}/Goldberg SteamEmu Saves"), true),
+        (format!("{appdata}/Goldberg Social Club Emu Saves"), false),
+        (format!("{appdata}/Goldberg UplayEmu Saves"), false),
+        (format!("{public}/Documents/Steam/CODEX"), true),
+        (format!("{public}/Documents/Steam/RUNE"), true),
+        (format!("{public}/Documents/OnlineFix"), true),
+    ]
+}
+
+/// Finds save folders of emulator-based games. Names come from the Steam IDs in the game list.
+pub fn scan_emulators() -> Res<Vec<Game>> {
+    let mut names: BTreeMap<u64, String> = BTreeMap::new();
+    if let Ok(list) = manifest() {
+        for (name, entry) in list {
+            if let Some(id) = entry.steam.and_then(|s| s.id) { names.insert(id, name); }
+        }
+    }
+    // game label -> every folder that holds its saves
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (root, numeric) in emulator_roots() {
+        let Ok(entries) = fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() { continue; }
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            let has_files = walkdir::WalkDir::new(entry.path()).into_iter().flatten().any(|e| e.file_type().is_file());
+            if !has_files { continue; }
+            let label = match (numeric, folder.parse::<u64>()) {
+                (true, Ok(id)) => match names.get(&id) {
+                    Some(name) => format!("{name} (Emulator)"),
+                    None => format!("App {id} (Emulator)"),
+                },
+                (true, Err(_)) => continue,
+                (false, _) => format!("{folder} (Emulator)"),
+            };
+            found.entry(label).or_default().push(entry.path().to_string_lossy().replace('/', "\\"));
+        }
+    }
+    Ok(found.into_iter().map(|(name, mut paths)| {
+        let path = paths.remove(0);
+        Game { name, path, items: vec![], skip_auto: false, extra: paths }
+    }).collect())
 }
