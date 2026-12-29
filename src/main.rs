@@ -40,21 +40,25 @@ fn set_tray(holder: &RefCell<Option<TrayIcon>>, menu: &Menu, on: bool) {
     }
 }
 
-thread_local! { static SELECTED: RefCell<HashSet<String>> = RefCell::default(); }
+thread_local! {
+    static SELECTED: RefCell<HashSet<String>> = RefCell::default();
+    static FOUND_SEL: RefCell<HashSet<String>> = RefCell::default();
+}
 
 /// Each item is "title\tsubtitle".
 fn list(items: impl IntoIterator<Item = String>) -> ModelRc<CardData> {
     let v: Vec<_> = items.into_iter()
         .map(|s| {
-            let mut parts = s.splitn(4, '\t');
+            let mut parts = s.splitn(5, '\t');
             let title = parts.next().unwrap_or("");
             let sub = parts.next().unwrap_or("");
             let badge = parts.next().filter(|b| !b.is_empty()).map(str::to_owned).unwrap_or_else(|| {
-                title.trim_start_matches("[added] ").chars().next()
+                title.trim_start_matches("[Added] ").chars().next()
                     .map(|c| c.to_uppercase().to_string()).unwrap_or_default()
             });
             let checked = parts.next() == Some("1");
-            CardData { title: title.into(), sub: sub.into(), badge: badge.into(), checked }
+            let index = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            CardData { title: title.into(), sub: sub.into(), badge: badge.into(), checked, index }
         })
         .collect();
     ModelRc::new(VecModel::from(v))
@@ -67,13 +71,57 @@ fn version_label(c: &engine::Config, g: &engine::Game, file: &str, n: usize) -> 
     };
     let bytes = std::fs::metadata(engine::folder(c, g).join(file)).map(|m| m.len()).unwrap_or(0);
     let note = if file.contains("_before-restore") { "  ·  saved before a restore" } else { "" };
-    format!("{title}\t{:.1} KB{note}\tv{n}", bytes as f64 / 1024.0)
+    let changed = engine::saves_changed(c, g, file).map(|d| format!("  ·  saves changed {d}")).unwrap_or_default();
+    format!("{title}\t{:.1} KB{changed}{note}\tv{n}", bytes as f64 / 1024.0)
+}
+
+/// Order the library is shown in. Items carry their real index, so clicks still find the right game.
+fn sort_order(c: &engine::Config) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..c.games.len()).collect();
+    match c.sort_key {
+        0 => {
+            order.sort_by_key(|&i| c.games[i].name.to_lowercase());
+            if c.sort_desc { order.reverse(); }
+        }
+        1 => { if c.sort_desc { order.reverse(); } }
+        _ => {
+            let (mut dated, mut never) = (vec![], vec![]);
+            for i in 0..c.games.len() {
+                let g = &c.games[i];
+                match engine::versions(c, g).first() {
+                    Some(f) => {
+                        let key = engine::saves_changed(c, g, f).unwrap_or_else(|| {
+                            if f.len() >= 16 { format!("{} {}", &f[..10], f[11..16].replace('-', ":")) } else { String::new() }
+                        });
+                        dated.push((key, i));
+                    }
+                    None => never.push(i),
+                }
+            }
+            dated.sort();
+            if c.sort_desc { dated.reverse(); }
+            order = dated.into_iter().map(|(_, i)| i).chain(never).collect();
+        }
+    }
+    order
+}
+
+/// Draws the scan results. Highlighted rows are the ones picked for "Add selected".
+fn render_found(ui: &App, c: &engine::Config, rows: &[(engine::Game, usize)]) {
+    let picked = |g: &engine::Game| FOUND_SEL.with(|s| s.borrow().contains(&g.name));
+    ui.set_found(list(rows.iter().enumerate().map(|(i, (g, n))| {
+        let added = c.games.iter().any(|a| engine::safe(&a.name).eq_ignore_ascii_case(&engine::safe(&g.name)));
+        let mark = if added { "[Added] " } else { "" };
+        format!("{mark}{}\t{n} files  ·  {}\t\t{}\t{i}", g.name, g.path, if picked(g) { "1" } else { "0" })
+    })));
+    ui.set_found_selected(rows.iter().filter(|(g, _)| picked(g)).count() as i32);
 }
 
 fn set_games(ui: &App, c: &engine::Config) {
     let picked = |g: &engine::Game| SELECTED.with(|s| s.borrow().contains(&g.name));
-    ui.set_games(list(c.games.iter().map(|g| {
-        format!("{}\t{}\t\t{}", g.name, core_last(c, g), if picked(g) { "1" } else { "0" })
+    ui.set_games(list(sort_order(c).into_iter().map(|i| {
+        let g = &c.games[i];
+        format!("{}\t{}\t\t{}\t{i}", g.name, core_last(c, g), if picked(g) { "1" } else { "0" })
     })));
     ui.set_selected_count(c.games.iter().filter(|g| picked(g)).count() as i32);
     ui.set_confirm_remove(false);
@@ -96,7 +144,13 @@ fn refresh(ui: &App, c: &engine::Config) {
             bytes += std::fs::metadata(engine::folder(c, g).join(v)).map(|m| m.len()).unwrap_or(0);
         }
     }
-    ui.set_stats(format!("{} games  ·  {count} backups  ·  {:.1} MB", c.games.len(), bytes as f64 / 1_048_576.0).into());
+    let games = c.games.len();
+    ui.set_stats(format!(
+        "{games} {}  ·  {count} {}  ·  {:.1} MB",
+        if games == 1 { "game" } else { "games" },
+        if count == 1 { "backup" } else { "backups" },
+        bytes as f64 / 1_048_576.0
+    ).into());
     ui.set_auto_on(c.games.get(selected as usize).is_some_and(|g| !g.skip_auto));
     ui.set_version(-1);
     ui.set_confirm(false);
@@ -104,9 +158,14 @@ fn refresh(ui: &App, c: &engine::Config) {
 }
 
 fn core_last(c: &engine::Config, g: &engine::Game) -> String {
-    match engine::versions(c, g).first().and_then(|v| v.get(..16)) {
-        Some(v) => format!("last backup {} {}", &v[..10], v[11..].replace('-', ":")),
-        None => "never backed up".into(),
+    match engine::versions(c, g).first() {
+        Some(file) if file.len() >= 16 => {
+            let changed = engine::saves_changed(c, g, file)
+                .map(|d| format!("  ·  saves changed {d}"))
+                .unwrap_or_default();
+            format!("last backup {} {}{changed}", &file[..10], file[11..16].replace('-', ":"))
+        }
+        _ => "never backed up".into(),
     }
 }
 
@@ -128,6 +187,40 @@ fn exe() -> String {
 }
 
 /// Runs slow work off the UI thread.
+fn log_path() -> std::path::PathBuf { engine::root().join("data/log.txt") }
+
+/// Adds one timestamped line per result line to data\log.txt.
+fn log_add(prefix: &str, text: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(engine::root().join("data"));
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path()) {
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let _ = writeln!(f, "{stamp}  {prefix}{line}");
+        }
+    }
+}
+
+/// Newest entries first. Keeps the file from growing forever.
+fn log_read() -> String {
+    let text = std::fs::read_to_string(log_path()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > 2000 {
+        let _ = std::fs::write(log_path(), lines[lines.len() - 1000..].join("\n") + "\n");
+    }
+    lines.iter().rev().take(500).copied().collect::<Vec<_>>().join("\n")
+}
+
+/// A long result (one line per game) becomes one short status line.
+fn summarize(message: &str) -> String {
+    if !message.contains('\n') { return message.to_string(); }
+    let count = |f: &dyn Fn(&str) -> bool| message.lines().filter(|l| f(l)).count();
+    let done = count(&|l| l.ends_with("backed up"));
+    let same = count(&|l| l.ends_with("unchanged"));
+    let failed = count(&|l| l.contains("FAILED"));
+    format!("Done: {done} backed up, {same} unchanged, {failed} failed. See Logs for details.")
+}
+
 fn run(ui: &App, job: impl FnOnce() -> String + Send + 'static) {
     ui.set_busy(true);
     ui.set_status("Working…".into());
@@ -136,7 +229,9 @@ fn run(ui: &App, job: impl FnOnce() -> String + Send + 'static) {
         let message = job();
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_busy(false);
-            ui.set_status(message.into());
+            log_add("", &message);
+            ui.set_status(summarize(&message).into());
+            ui.set_log(log_read().into());
             ui.invoke_reload();
         });
     });
@@ -174,16 +269,29 @@ fn main() -> engine::Res<()> {
     if std::env::args().any(|a| a == "--silent") {
         config.games.retain(|g| !g.skip_auto);
         std::fs::create_dir_all(engine::root().join("data"))?;
-        std::fs::write(engine::root().join("data/last-run.log"), engine::backup_all(&config))?;
+        let result = engine::backup_all(&config);
+        std::fs::write(engine::root().join("data/last-run.log"), &result)?;
+        log_add("[auto] ", &result);
         return Ok(());
     }
 
     let ui = App::new()?;
+    {
+        let weak = ui.as_weak();
+        ui.on_load_log(move || { if let Some(ui) = weak.upgrade() { ui.set_log(log_read().into()); } });
+        let weak = ui.as_weak();
+        ui.on_clear_log(move || {
+            let _ = std::fs::remove_file(log_path());
+            if let Some(ui) = weak.upgrade() { ui.set_log("".into()); ui.set_status("Log cleared.".into()); }
+        });
+    }
     ui.set_app_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     let cfg = Rc::new(RefCell::new(config));
     {
         let mut c = cfg.borrow_mut();
         ui.set_dest(c.dest.clone().into());
+        ui.set_sort_key(c.sort_key);
+        ui.set_sort_desc(c.sort_desc);
         ui.set_keep(c.keep as i32);
         ui.set_unit(if c.every == 0 { 0 } else if c.minutes { 3 } else if c.days { 2 } else { 1 });
         ui.set_every(c.every.max(1) as i32);
@@ -260,14 +368,25 @@ fn main() -> engine::Res<()> {
         let c = cfg.borrow();
         refresh(&ui, &c);
         let rows = results.lock().unwrap();
-        ui.set_found(list(rows.iter().map(|(g, n)| {
-            let added = c.games.iter().any(|a| engine::safe(&a.name).eq_ignore_ascii_case(&engine::safe(&g.name)));
-            let mark = if added { "[added] " } else { "" };
-            format!("{mark}{}\t{n} files  ·  {}", g.name, g.path)
-        })));
+        render_found(&ui, &c, &rows);
     });
+    {
+        let (weak, shared, rows) = (ui.as_weak(), cfg.clone(), found.clone());
+        ui.on_toggle_found(move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            let rows = rows.lock().unwrap();
+            if let Some((g, _)) = rows.get(i as usize) {
+                FOUND_SEL.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if !s.remove(&g.name) { s.insert(g.name.clone()); }
+                });
+            }
+            render_found(&ui, &shared.borrow(), &rows);
+        });
+    }
     let results = found.clone();
     on!(on_scan, |ui, _cfg| {
+        FOUND_SEL.with(|s| s.borrow_mut().clear());
         let results = results.clone();
         run(&ui, move || match detect::scan() {
             Ok(games) => {
@@ -283,17 +402,35 @@ fn main() -> engine::Res<()> {
         });
     });
     let results = found.clone();
+    on!(on_scan_emu, |ui, _cfg| {
+        FOUND_SEL.with(|s| s.borrow_mut().clear());
+        let results = results.clone();
+        run(&ui, move || match detect::scan_emulators() {
+            Ok(games) => {
+                let rows: Vec<_> = games.into_iter()
+                    .filter_map(|g| engine::collect(&g).ok().map(|f| (g, f.len())))
+                    .filter(|(_, n)| *n > 0)
+                    .collect();
+                let message = format!("Found {} emulator games with save files.", rows.len());
+                *results.lock().unwrap() = rows;
+                message
+            }
+            Err(e) => format!("Emulator scan failed: {e}"),
+        });
+    });
+    let results = found.clone();
     on!(on_add_found, |ui, cfg| {
         let rows = results.lock().unwrap();
-        let pick = ui.get_pick() as usize;
         let all = ui.get_add_every();
         let mut c = cfg.borrow_mut();
-        for (i, (g, _)) in rows.iter().enumerate() {
+        for (g, _) in rows.iter() {
             let key = engine::safe(&g.name);
-            if (all || i == pick) && !c.games.iter().any(|a| engine::safe(&a.name).eq_ignore_ascii_case(&key)) {
+            let wanted = all || FOUND_SEL.with(|s| s.borrow().contains(&g.name));
+            if wanted && !c.games.iter().any(|a| engine::safe(&a.name).eq_ignore_ascii_case(&key)) {
                 c.games.push(g.clone());
             }
         }
+        FOUND_SEL.with(|s| s.borrow_mut().clear());
         let message = engine::save(&c).map_or_else(|e| e.to_string(), |_| "Added.".into());
         drop(c);
         drop(rows);
@@ -323,7 +460,7 @@ fn main() -> engine::Res<()> {
             ui.set_status("That game name is already used.".into());
             return;
         }
-        c.games.push(engine::Game { name, path, items: vec![], skip_auto: false });
+        c.games.push(engine::Game { name, path, items: vec![], skip_auto: false, extra: vec![] });
         ui.set_status(engine::save(&c).map_or_else(|e| e.to_string(), |_| "Game added.".into()).into());
         ui.set_name("".into());
         ui.set_path("".into());
@@ -405,6 +542,7 @@ fn main() -> engine::Res<()> {
         let before = c.games.len();
         SELECTED.with(|s| c.games.retain(|g| !s.borrow().contains(&g.name)));
         SELECTED.with(|s| s.borrow_mut().clear());
+        ui.set_select_mode(false);
         let removed = before - c.games.len();
         let message = engine::save(&c).map_or_else(|e| e.to_string(), |_| format!("Removed {removed} games. Their backups are kept."));
         ui.set_status(message.into());
@@ -433,6 +571,68 @@ fn main() -> engine::Res<()> {
         };
         ui.set_status(message.into());
         ui.invoke_reload();
+    });
+    on!(on_set_sort, |ui, cfg| {
+        let mut c = cfg.borrow_mut();
+        c.sort_key = ui.get_sort_key();
+        c.sort_desc = ui.get_sort_desc();
+        let _ = engine::save(&c);
+        set_games(&ui, &c);
+    });
+    on!(on_edit_open, |ui, cfg| {
+        let c = cfg.borrow();
+        let Some(g) = c.games.get(ui.get_game() as usize) else { return };
+        let extra = |n: usize| g.extra.get(n).cloned().unwrap_or_default();
+        refresh(&ui, &c);
+        ui.set_edit_main(g.path.clone().into());
+        ui.set_edit_x1(extra(0).into());
+        ui.set_edit_x2(extra(1).into());
+        ui.set_edit_x3(extra(2).into());
+        ui.set_page(4);
+    });
+    {
+        let weak = ui.as_weak();
+        ui.on_browse_edit(move |which| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                let text: slint::SharedString = p.display().to_string().into();
+                match which {
+                    0 => ui.set_edit_main(text),
+                    1 => ui.set_edit_x1(text),
+                    2 => ui.set_edit_x2(text),
+                    _ => ui.set_edit_x3(text),
+                }
+            }
+        });
+    }
+    on!(on_save_edit, |ui, cfg| {
+        let mut c = cfg.borrow_mut();
+        let main = ui.get_edit_main().trim().to_string();
+        let wanted: Vec<String> = [ui.get_edit_x1(), ui.get_edit_x2(), ui.get_edit_x3()]
+            .iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        if !std::path::Path::new(&main).is_dir() {
+            ui.set_status("The main location must be an existing folder.".into());
+            return;
+        }
+        if let Some(bad) = wanted.iter().find(|x| !std::path::Path::new(x.as_str()).is_dir()) {
+            ui.set_status(format!("Folder not found: {bad}").into());
+            return;
+        }
+        let mut extra: Vec<String> = vec![];
+        for x in wanted {
+            if !x.eq_ignore_ascii_case(&main) && !extra.iter().any(|e| e.eq_ignore_ascii_case(&x)) { extra.push(x); }
+        }
+        let Some(g) = c.games.get_mut(ui.get_game() as usize) else { return };
+        if !g.path.eq_ignore_ascii_case(&main) {
+            // A new main folder is backed up whole, not just the files that were detected.
+            g.items.clear();
+            g.path = main;
+        }
+        g.extra = extra;
+        let message = engine::save(&c).map_or_else(|e| e.to_string(), |_| "Locations saved. The next backup uses them.".into());
+        ui.set_status(message.into());
+        ui.set_page(1);
+        refresh(&ui, &c);
     });
     on!(on_backup_one, |ui, cfg| {
         let c = cfg.borrow().clone();
@@ -475,8 +675,10 @@ fn main() -> engine::Res<()> {
             ui.set_status("Close the game, then click again to restore.".into());
             return;
         }
-        run(&ui, move || engine::restore(&c, &g, &v)
-            .map_or_else(|e| format!("Restore failed: {e}"), |_| "Restored.".into()));
+        run(&ui, move || engine::restore(&c, &g, &v).map_or_else(
+            |e| format!("Restore failed: {e}"),
+            |skipped| if skipped == 0 { "Restored.".into() } else { format!("Restored. {skipped} files were skipped because their location is no longer set.") },
+        ));
     });
 
     let mode = close_mode.clone();
