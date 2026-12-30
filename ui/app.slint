@@ -110,6 +110,10 @@ component PickCards inherits ListView {
 
 component GameCards inherits ListView {
     in property <[CardData]> rows;
+    in property <length> start-y;
+    callback moved(length);
+    init => { self.content-y = root.start-y; }
+    changed content-y => { root.moved(self.content-y); }
     callback open(int);
     callback context(int, length, length);
     callback toggle(int);
@@ -197,8 +201,13 @@ export component App inherits Window {
     in-out property <string> edit-x1;
     in-out property <string> edit-x2;
     in-out property <string> edit-x3;
+    in-out property <length> list-scroll;
     in property <int> found-selected;
     callback toggle-found(int);
+    in property <string> alert-text;
+    in property <int> alert-count;
+    callback backup-changed();
+    callback find-game();
     callback set-sort();
     callback scan-emu();
     callback edit-open();
@@ -276,25 +285,34 @@ export component App inherits Window {
 
         if root.page == 0: Panel {
             vertical-stretch: 1;
+            if root.alert-count > 0: Rectangle {
+                height: 46px; border-radius: 12px; background: #2d2a1f; border-width: 1px; border-color: #4a4128;
+                HorizontalLayout {
+                    padding: 8px; padding-left: 14px; spacing: 10px;
+                    VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #d6a15c; } }
+                    Text { text: root.alert-text; color: #ecd9b0; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    Btn { text: "Back Up Now"; primary: true; enabled: !root.busy; clicked => { root.backup-changed(); } }
+                }
+            }
             if !root.select-mode: HorizontalLayout {
                 spacing: 6px;
                 Text { text: "Sort"; color: #8f979c; font-size: 12px; vertical-alignment: center; }
-                Chip { text: "A–Z"; active: root.sort-key == 0; clicked => { root.sort-key = 0; root.set-sort(); } }
-                Chip { text: "Last added"; active: root.sort-key == 1; clicked => { root.sort-key = 1; root.set-sort(); } }
-                Chip { text: "Last modified"; active: root.sort-key == 2; clicked => { root.sort-key = 2; root.set-sort(); } }
+                Chip { text: "A–Z"; active: root.sort-key == 0; clicked => { root.sort-key = 0; root.sort-desc = false; root.set-sort(); } }
+                Chip { text: "Last Added"; active: root.sort-key == 1; clicked => { root.sort-key = 1; root.sort-desc = true; root.set-sort(); } }
+                Chip { text: "Last Modified"; active: root.sort-key == 2; clicked => { root.sort-key = 2; root.sort-desc = true; root.set-sort(); } }
                 Chip { text: root.sort-desc ? "Descending ↓" : "Ascending ↑"; clicked => { root.sort-desc = !root.sort-desc; root.set-sort(); } }
                 Rectangle { }
-                Btn { text: "Back up all"; primary: true; enabled: !root.busy && root.games.length > 0; clicked => { root.backup-all(); } }
+                Btn { text: "Back Up All"; primary: true; enabled: !root.busy && root.games.length > 0; clicked => { root.backup-all(); } }
             }
             if root.select-mode: Rectangle {
                 height: 44px; border-radius: 12px; background: #20362f;
                 HorizontalLayout {
                     padding: 6px; padding-left: 16px; spacing: 8px;
-                    Text { text: root.selected-count + " selected"; color: #bfeedd; font-weight: 700; vertical-alignment: center; }
+                    Text { text: root.selected-count + " Selected"; color: #bfeedd; font-weight: 700; vertical-alignment: center; }
                     Rectangle { }
-                    Btn { text: "Back up"; primary: true; enabled: !root.busy && root.selected-count > 0; clicked => { root.backup-selected(); } }
-                    Btn { text: root.confirm-remove ? "Confirm remove" : "Remove"; danger: true; enabled: !root.busy && root.selected-count > 0; clicked => { root.remove-selected(); } }
-                    Btn { text: "Select all"; clicked => { root.select-all(); } }
+                    Btn { text: "Back Up"; primary: true; enabled: !root.busy && root.selected-count > 0; clicked => { root.backup-selected(); } }
+                    Btn { text: root.confirm-remove ? "Confirm Remove" : "Remove"; danger: true; enabled: !root.busy && root.selected-count > 0; clicked => { root.remove-selected(); } }
+                    Btn { text: "Select All"; clicked => { root.select-all(); } }
                     Btn { text: "Done"; clicked => { root.clear-selection(); root.select-mode = false; } }
                 }
             }
@@ -304,6 +322,8 @@ export component App inherits Window {
             }
             GameCards {
                 rows: root.games;
+                start-y: root.list-scroll;
+                moved(y) => { root.list-scroll = y; }
                 select-mode: root.select-mode;
                 open(i) => { root.game = i; root.page = 1; root.reload(); }
                 context(i, x, y) => { root.menu-game = i; root.menu-x = x; root.menu-y = y; root.menu-open = true; }
@@ -318,15 +338,15 @@ export component App inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     Btn { text: "Back"; clicked => { root.page = 0; root.game = -1; root.reload(); } }
-                    Btn { text: "Back up now"; primary: true; enabled: !root.busy; clicked => { root.backup-one(); } }
-                    Btn { text: "Open save folder"; clicked => { root.open-folder(false); } }
-                    Btn { text: "Open backup folder"; clicked => { root.open-folder(true); } }
-                    Btn { text: "Edit locations"; clicked => { root.edit-open(); } }
+                    Btn { text: "Back Up Now"; primary: true; enabled: !root.busy; clicked => { root.backup-one(); } }
+                    Btn { text: "Open Save Folder"; clicked => { root.open-folder(false); } }
+                    Btn { text: "Open Backup Folder"; clicked => { root.open-folder(true); } }
+                    Btn { text: "Edit Locations"; clicked => { root.edit-open(); } }
                     Rectangle { }
                 }
                 HorizontalLayout {
                     VerticalLayout {
-                        Text { text: "Include in auto backup"; color: #eef0f1; font-size: 14px; font-weight: 600; }
+                        Text { text: "Include in Auto Backup"; color: #eef0f1; font-size: 14px; font-weight: 600; }
                         Text { text: "Off skips this game in scheduled backups."; color: #8f979c; font-size: 12px; }
                     }
                     Rectangle { }
@@ -334,35 +354,35 @@ export component App inherits Window {
                 }
             }
             Panel {
-                title: "Backup history";
+                title: "Backup History";
                 hint: "Newest first. Select a version to restore it.";
                 vertical-stretch: 1;
                 Cards { rows: root.versions; current: root.version; picked(i) => { root.version = i; root.confirm = false; root.confirm-delete = false; } }
                 HorizontalLayout {
                     spacing: 8px;
-                    Btn { text: root.confirm ? "Confirm restore" : "Restore selected"; primary: true; enabled: !root.busy && root.version >= 0; clicked => { root.confirm-delete = false; root.restore(); } }
-                    Btn { text: root.confirm-delete ? "Confirm delete" : "Delete backup"; danger: true; enabled: !root.busy && root.version >= 0; clicked => { root.confirm = false; root.delete-version(); } }
+                    Btn { text: root.confirm ? "Confirm Restore" : "Restore Selected"; primary: true; enabled: !root.busy && root.version >= 0; clicked => { root.confirm-delete = false; root.restore(); } }
+                    Btn { text: root.confirm-delete ? "Confirm Delete" : "Delete Backup"; danger: true; enabled: !root.busy && root.version >= 0; clicked => { root.confirm = false; root.delete-version(); } }
                     Rectangle { }
-                    Btn { text: "Remove game"; danger: true; enabled: !root.busy; clicked => { root.remove(); } }
+                    Btn { text: "Remove Game"; danger: true; enabled: !root.busy; clicked => { root.remove(); } }
                 }
             }
         }
 
         if root.page == 4: Panel {
             vertical-stretch: 1;
-            title: "Edit locations";
+            title: "Edit Locations";
             hint: root.game-title + "  ·  Folders Save Reaper backs up for this game. A restore puts each folder back where it came from.";
-            Text { text: "Main save location"; color: #dfe4e7; font-size: 13px; font-weight: 600; }
+            Text { text: "Main Save Location"; color: #dfe4e7; font-size: 13px; font-weight: 600; }
             LocRow { value <=> root.edit-main; hint: "Main folder"; clearable: false; browse => { root.browse-edit(0); } }
             Text { text: "Changing it backs up the whole new folder instead of only the detected files."; color: #8f979c; font-size: 12px; wrap: word-wrap; }
-            Text { text: "Extra locations (optional)"; color: #dfe4e7; font-size: 13px; font-weight: 600; }
+            Text { text: "Extra Locations (Optional)"; color: #dfe4e7; font-size: 13px; font-weight: 600; }
             LocRow { value <=> root.edit-x1; hint: "Extra folder 1"; browse => { root.browse-edit(1); } }
             LocRow { value <=> root.edit-x2; hint: "Extra folder 2"; browse => { root.browse-edit(2); } }
             LocRow { value <=> root.edit-x3; hint: "Extra folder 3"; browse => { root.browse-edit(3); } }
             Rectangle { vertical-stretch: 1; }
             HorizontalLayout {
                 spacing: 8px;
-                Btn { text: "Save locations"; primary: true; enabled: !root.busy; clicked => { root.save-edit(); } }
+                Btn { text: "Save Locations"; primary: true; enabled: !root.busy; clicked => { root.save-edit(); } }
                 Btn { text: "Cancel"; clicked => { root.page = 1; root.reload(); } }
                 Rectangle { }
             }
@@ -370,13 +390,13 @@ export component App inherits Window {
 
         if root.page == 3: Panel {
             vertical-stretch: 1;
-            title: "Activity log";
+            title: "Activity Log";
             hint: "Newest first. Includes backups made by auto backup.";
             TextEdit { read-only: true; text: root.log; }
             HorizontalLayout {
                 spacing: 8px;
                 Btn { text: "Refresh"; clicked => { root.load-log(); } }
-                Btn { text: "Clear log"; danger: true; clicked => { root.clear-log(); } }
+                Btn { text: "Clear Log"; danger: true; clicked => { root.clear-log(); } }
                 Rectangle { }
             }
         }
@@ -385,27 +405,28 @@ export component App inherits Window {
         HorizontalLayout {
             spacing: 10px;
             Panel {
-                title: "Add games";
-                hint: "Scan finds saves for games on this PC. Emulator scan covers CODEX, RUNE, EMPRESS, Goldberg, etc. folders. Or add a folder yourself.";
+                title: "Add Games";
+                hint: "Scan finds saves for games on this PC. Emulator scan covers CODEX, RUNE, EMPRESS, Goldberg, etc. folders. Or drop a game's .exe on this window, or add a folder yourself.";
                 horizontal-stretch: 1;
-                LineEdit { placeholder-text: "Game name"; text <=> root.name; }
+                LineEdit { placeholder-text: "Game Name"; text <=> root.name; }
                 HorizontalLayout {
                     spacing: 8px;
-                    LineEdit { placeholder-text: "Save folder"; text <=> root.path; }
+                    LineEdit { placeholder-text: "Save Folder"; text <=> root.path; }
                     Btn { text: "Browse"; clicked => { root.browse(); } }
                 }
                 HorizontalLayout {
                     spacing: 8px;
                     Btn { text: "Add"; enabled: !root.busy; clicked => { root.add(); } }
-                    Btn { text: "Scan this PC"; primary: true; enabled: !root.busy; clicked => { root.scan(); } }
-                    Btn { text: "Scan Emulator saves"; enabled: !root.busy; clicked => { root.scan-emu(); } }
+                    Btn { text: "Scan This PC"; primary: true; enabled: !root.busy; clicked => { root.scan(); } }
+                    Btn { text: "Scan Emulator Saves"; enabled: !root.busy; clicked => { root.scan-emu(); } }
+                    Btn { text: "Find Game From .exe"; enabled: !root.busy; clicked => { root.find-game(); } }
                     Rectangle { }
                 }
                 PickCards { rows: root.found; min-height: 180px; toggled(i) => { root.toggle-found(i); } }
                 HorizontalLayout {
                     spacing: 8px;
-                    Btn { text: "Add selected (" + root.found-selected + ")"; enabled: !root.busy && root.found-selected > 0; clicked => { root.add-every = false; root.add-found(); } }
-                    Btn { text: "Add all found"; enabled: !root.busy; clicked => { root.add-every = true; root.add-found(); } }
+                    Btn { text: "Add Selected (" + root.found-selected + ")"; enabled: !root.busy && root.found-selected > 0; clicked => { root.add-every = false; root.add-found(); } }
+                    Btn { text: "Add All Found"; enabled: !root.busy; clicked => { root.add-every = true; root.add-found(); } }
                     Rectangle { }
                 }
             }
@@ -418,7 +439,7 @@ export component App inherits Window {
                     HorizontalLayout {
                         spacing: 10px;
                         VerticalLayout { horizontal-stretch: 1;
-                            Text { text: "Auto backup"; color: #eef0f1; font-size: 14px; font-weight: 700; }
+                            Text { text: "Auto Backup"; color: #eef0f1; font-size: 14px; font-weight: 700; }
                             Text { text: "Windows runs it on a schedule, even when Save Reaper is closed. Press Save to apply."; color: #8f979c; font-size: 12px; wrap: word-wrap; }
                         }
                         
@@ -438,7 +459,7 @@ export component App inherits Window {
                     }
                 }
                 Panel {
-                    title: "Backup folder";
+                    title: "Backup Folder";
                     hint: "Existing backups are not moved.";
                     HorizontalLayout {
                         spacing: 8px;
@@ -447,7 +468,7 @@ export component App inherits Window {
                     }
                 }
                 Panel {
-                    title: "Versions to keep";
+                    title: "Versions to Keep";
                     hint: "Older backups are deleted automatically.";
                     HorizontalLayout {
                         spacing: 6px;
@@ -459,12 +480,12 @@ export component App inherits Window {
                     }
                 }
                 Panel {
-                    title: "When I close the window";
+                    title: "When I Close the Window";
                     hint: "Ask me and Keep running show a tray icon. Right-click it for Open, Back up all and Quit.";
                     HorizontalLayout {
                         spacing: 6px;
-                        Chip { text: "Ask me"; active: root.close-mode == 0; clicked => { root.close-mode = 0; root.apply-tray(); } }
-                        Chip { text: "Keep running"; active: root.close-mode == 1; clicked => { root.close-mode = 1; root.apply-tray(); } }
+                        Chip { text: "Ask Me"; active: root.close-mode == 0; clicked => { root.close-mode = 0; root.apply-tray(); } }
+                        Chip { text: "Keep Running"; active: root.close-mode == 1; clicked => { root.close-mode = 1; root.apply-tray(); } }
                         Chip { text: "Quit"; active: root.close-mode == 2; clicked => { root.close-mode = 2; root.apply-tray(); } }
                         Rectangle { }
                     }
@@ -481,7 +502,7 @@ export component App inherits Window {
                 Text { text: root.status; color: #8f979c; font-size: 12px; overflow: elide; }
                 Text { text: root.app-version; color: #6d757a; font-size: 11px; }
             }
-            if root.page == 2: Btn { text: "Save settings"; primary: true; enabled: !root.busy; clicked => { root.save-settings(); } }
+            if root.page == 2: Btn { text: "Save Settings"; primary: true; enabled: !root.busy; clicked => { root.save-settings(); } }
         }
     }
 
@@ -497,11 +518,11 @@ export component App inherits Window {
             VerticalLayout {
                 padding: 6px; spacing: 2px;
                 MenuRow { text: "Open"; clicked => { root.menu-open = false; root.game = root.menu-game; root.page = 1; root.reload(); } }
-                MenuRow { text: "Back up now"; clicked => { root.menu-open = false; root.game = root.menu-game; root.backup-one(); } }
+                MenuRow { text: "Back Up Now"; clicked => { root.menu-open = false; root.game = root.menu-game; root.backup-one(); } }
                 MenuRow { text: "Select"; clicked => { root.menu-open = false; root.select-mode = true; root.toggle-game(root.menu-game); } }
-                MenuRow { text: "Edit locations"; clicked => { root.menu-open = false; root.game = root.menu-game; root.edit-open(); } }
-                MenuRow { text: "Open save folder"; clicked => { root.menu-open = false; root.game = root.menu-game; root.open-folder(false); } }
-                MenuRow { text: "Remove game"; danger: true; clicked => { root.menu-open = false; root.game = root.menu-game; root.remove(); } }
+                MenuRow { text: "Edit Locations"; clicked => { root.menu-open = false; root.game = root.menu-game; root.edit-open(); } }
+                MenuRow { text: "Open Save Folder"; clicked => { root.menu-open = false; root.game = root.menu-game; root.open-folder(false); } }
+                MenuRow { text: "Remove Game"; danger: true; clicked => { root.menu-open = false; root.game = root.menu-game; root.remove(); } }
             }
         }
     }
@@ -523,7 +544,7 @@ export component App inherits Window {
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     spacing: 8px;
-                    Btn { text: "Keep running"; primary: true; clicked => { root.keep-running(); } }
+                    Btn { text: "Keep Running"; primary: true; clicked => { root.keep-running(); } }
                     Btn { text: "Quit"; danger: true; clicked => { root.quit-app(); } }
                     Rectangle { }
                     Btn { text: "Cancel"; clicked => { root.ask-open = false; } }
