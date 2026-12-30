@@ -148,6 +148,7 @@ fn make(c: &Config, g: &Game, tag: &str) -> Res<bool> {
 
 pub fn backup(c: &Config, g: &Game) -> Res<bool> {
     let made = make(c, g, "")?;
+    mark_seen(c, g);
     let _ = write_info(c, g);
     for old in versions(c, g).into_iter().skip(c.keep.max(1)) {
         fs::remove_file(folder(c, g).join(old))?;
@@ -264,4 +265,61 @@ fn write_info(c: &Config, g: &Game) -> Res<()> {
     ));
     fs::write(folder(c, g).join(format!("{}_Info.txt", safe(&g.name))), text)?;
     Ok(())
+}
+
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn local_secs(t: chrono::NaiveDateTime) -> Option<u64> {
+    t.and_local_timezone(chrono::Local).single().map(|d| d.timestamp().max(0) as u64)
+}
+
+type LiveCache = Mutex<HashMap<String, (std::time::Instant, Option<SystemTime>)>>;
+
+fn live_cache() -> &'static LiveCache {
+    static LIVE: OnceLock<LiveCache> = OnceLock::new();
+    LIVE.get_or_init(Default::default)
+}
+
+fn live_key(g: &Game) -> String { format!("{}|{}|{}", g.name, g.path, g.extra.join(";")) }
+
+/// Newest modified time among a game's save files right now.
+pub fn live_newest(g: &Game) -> Option<SystemTime> {
+    let fresh = collect(g).ok()?.values().filter_map(|p| fs::metadata(p).ok()?.modified().ok()).max();
+    if let Ok(mut map) = live_cache().lock() { map.insert(live_key(g), (std::time::Instant::now(), fresh)); }
+    fresh
+}
+
+/// The same, reused for two minutes so sorting and drawing the list stay fast.
+pub fn live_newest_cached(g: &Game) -> Option<SystemTime> {
+    if let Ok(map) = live_cache().lock() {
+        if let Some((at, value)) = map.get(&live_key(g)) {
+            if at.elapsed().as_secs() < 120 { return *value; }
+        }
+    }
+    live_newest(g)
+}
+
+/// When the game's saves last changed, as "YYYY-MM-DD HH:MM".
+pub fn saves_now(g: &Game) -> Option<String> {
+    live_newest_cached(g).map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// Remembers how new the saves were when they were last backed up (or found unchanged).
+fn mark_seen(c: &Config, g: &Game) {
+    if let Some(t) = live_newest(g) {
+        let _ = fs::write(folder(c, g).join(".last_seen"), secs(t).to_string());
+    }
+}
+
+/// True when the saves were changed after the latest backup.
+pub fn changed_since_backup(c: &Config, g: &Game) -> bool {
+    let Some(latest) = versions(c, g).into_iter().next() else { return false };
+    let Some(live) = live_newest(g) else { return false };
+    let from_minute = |s: String| chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M").ok().and_then(local_secs).map(|v| v + 60);
+    let seen = fs::read_to_string(folder(c, g).join(".last_seen")).ok().and_then(|t| t.trim().parse::<u64>().ok())
+        .or_else(|| saves_changed(c, g, &latest).and_then(from_minute))
+        .or_else(|| latest.get(..19).and_then(|n| chrono::NaiveDateTime::parse_from_str(n, "%Y-%m-%d_%H-%M-%S").ok()).and_then(local_secs));
+    seen.is_some_and(|s| secs(live) > s)
 }
