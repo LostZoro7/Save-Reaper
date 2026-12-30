@@ -70,8 +70,8 @@ fn version_label(c: &engine::Config, g: &engine::Game, file: &str, n: usize) -> 
         _ => file.to_string(),
     };
     let bytes = std::fs::metadata(engine::folder(c, g).join(file)).map(|m| m.len()).unwrap_or(0);
-    let note = if file.contains("_before-restore") { "  ·  saved before a restore" } else { "" };
-    let changed = engine::saves_changed(c, g, file).map(|d| format!("  ·  saves changed {d}")).unwrap_or_default();
+    let note = if file.contains("_before-restore") { "  ·  Saved before a restore" } else { "" };
+    let changed = engine::saves_changed(c, g, file).map(|d| format!("  ·  Saves changed {d}")).unwrap_or_default();
     format!("{title}\t{:.1} KB{changed}{note}\tv{n}", bytes as f64 / 1024.0)
 }
 
@@ -85,22 +85,20 @@ fn sort_order(c: &engine::Config) -> Vec<usize> {
         }
         1 => { if c.sort_desc { order.reverse(); } }
         _ => {
-            let (mut dated, mut never) = (vec![], vec![]);
+            // Sort by when the saves really last changed; fall back to the date stored in the latest backup.
+            let (mut dated, mut undated) = (vec![], vec![]);
             for i in 0..c.games.len() {
                 let g = &c.games[i];
-                match engine::versions(c, g).first() {
-                    Some(f) => {
-                        let key = engine::saves_changed(c, g, f).unwrap_or_else(|| {
-                            if f.len() >= 16 { format!("{} {}", &f[..10], f[11..16].replace('-', ":")) } else { String::new() }
-                        });
-                        dated.push((key, i));
-                    }
-                    None => never.push(i),
+                let key = engine::saves_now(g)
+                    .or_else(|| engine::versions(c, g).first().and_then(|f| engine::saves_changed(c, g, f)));
+                match key {
+                    Some(k) => dated.push((k, g.name.to_lowercase(), i)),
+                    None => undated.push(i),
                 }
             }
             dated.sort();
             if c.sort_desc { dated.reverse(); }
-            order = dated.into_iter().map(|(_, i)| i).chain(never).collect();
+            order = dated.into_iter().map(|(_, _, i)| i).chain(undated).collect();
         }
     }
     order
@@ -115,6 +113,58 @@ fn render_found(ui: &App, c: &engine::Config, rows: &[(engine::Game, usize)]) {
         format!("{mark}{}\t{n} files  ·  {}\t\t{}\t{i}", g.name, g.path, if picked(g) { "1" } else { "0" })
     })));
     ui.set_found_selected(rows.iter().filter(|(g, _)| picked(g)).count() as i32);
+}
+
+/// Looks up the save locations of a dropped or picked game (.exe or folder) and shows them in Settings.
+fn identify_dropped(ui: &App, found: Arc<Mutex<Vec<(engine::Game, usize)>>>, path: std::path::PathBuf) {
+    ui.set_busy(true);
+    ui.set_page(2);
+    ui.set_status("Looking for this game's save locations…".into());
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let result = detect::from_exe(&path);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_busy(false);
+            match result {
+                Ok(id) => {
+                    let rows: Vec<_> = id.games.into_iter()
+                        .filter_map(|g| engine::collect(&g).ok().map(|f| (g, f.len())))
+                        .filter(|(_, n)| *n > 0)
+                        .collect();
+                    FOUND_SEL.with(|s| *s.borrow_mut() = rows.iter().map(|(g, _)| g.name.clone()).collect());
+                    let message = if rows.is_empty() {
+                        ui.set_name(id.name.clone().into());
+                        format!("No save files found for {} yet. Play and save once, or add its folder with Add.", id.name)
+                    } else {
+                        format!("Found {} save location(s) for {}. Press Add Selected.", rows.len(), id.name)
+                    };
+                    *found.lock().unwrap() = rows;
+                    ui.set_status(message.into());
+                }
+                Err(e) => ui.set_status(format!("Could not identify the game: {e}").into()),
+            }
+            ui.invoke_reload();
+        });
+    });
+}
+
+/// Which games changed after their last backup, checked off the UI thread.
+fn check_changes(weak: slint::Weak<App>, c: engine::Config, store: Arc<Mutex<Vec<String>>>) {
+    std::thread::spawn(move || {
+        let names: Vec<String> = c.games.iter().filter(|g| engine::changed_since_backup(&c, g)).map(|g| g.name.clone()).collect();
+        let text = match names.len() {
+            0 => String::new(),
+            1 => format!("{} has changed since its last backup.", names[0]),
+            2 => format!("{} and {} have changed since their last backup.", names[0], names[1]),
+            n => format!("{}, {} and {} more have changed since their last backup.", names[0], names[1], n - 2),
+        };
+        let count = names.len() as i32;
+        *store.lock().unwrap() = names;
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_alert_count(count);
+            ui.set_alert_text(text.into());
+        });
+    });
 }
 
 fn set_games(ui: &App, c: &engine::Config) {
@@ -158,14 +208,15 @@ fn refresh(ui: &App, c: &engine::Config) {
 }
 
 fn core_last(c: &engine::Config, g: &engine::Game) -> String {
+    let now = engine::saves_now(g);
     match engine::versions(c, g).first() {
         Some(file) if file.len() >= 16 => {
-            let changed = engine::saves_changed(c, g, file)
-                .map(|d| format!("  ·  saves changed {d}"))
+            let changed = now.or_else(|| engine::saves_changed(c, g, file))
+                .map(|d| format!("  ·  Saves changed {d}"))
                 .unwrap_or_default();
-            format!("last backup {} {}{changed}", &file[..10], file[11..16].replace('-', ":"))
+            format!("Last backup {} {}{changed}", &file[..10], file[11..16].replace('-', ":"))
         }
-        _ => "never backed up".into(),
+        _ => format!("Never backed up{}", now.map(|d| format!("  ·  Saves changed {d}")).unwrap_or_default()),
     }
 }
 
@@ -306,11 +357,12 @@ fn main() -> engine::Res<()> {
     }
 
     let found: Arc<Mutex<Vec<(engine::Game, usize)>>> = Default::default();
+    let changed: Arc<Mutex<Vec<String>>> = Default::default();
 
     // Tray: menu, icon, and hiding the window when it is minimized.
     let menu = Menu::new();
     let open_item = MenuItem::new("Open", true, None);
-    let backup_item = MenuItem::new("Back up all", true, None);
+    let backup_item = MenuItem::new("Back Up All", true, None);
     let quit_item = MenuItem::new("Quit Save Reaper", true, None);
     let _ = menu.append_items(&[&open_item, &backup_item, &PredefinedMenuItem::separator(), &quit_item]);
     let (open_id, backup_id, quit_id) = (open_item.id().clone(), backup_item.id().clone(), quit_item.id().clone());
@@ -364,9 +416,11 @@ fn main() -> engine::Res<()> {
     }
 
     let results = found.clone();
+    let changed_r = changed.clone();
     on!(on_reload, |ui, cfg| {
         let c = cfg.borrow();
         refresh(&ui, &c);
+        if ui.get_page() == 0 { check_changes(ui.as_weak(), c.clone(), changed_r.clone()); }
         let rows = results.lock().unwrap();
         render_found(&ui, &c, &rows);
     });
@@ -704,6 +758,47 @@ fn main() -> engine::Res<()> {
         }
     });
     ui.on_quit_app(|| { let _ = slint::quit_event_loop(); });
+    // Drop a game's .exe (or folder) on the window to find its save locations.
+    {
+        use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
+        let (weak, rows) = (ui.as_weak(), found.clone());
+        ui.window().on_winit_window_event(move |_, event| {
+            if let winit::event::WindowEvent::DroppedFile(path) = event {
+                if let Some(ui) = weak.upgrade() { identify_dropped(&ui, rows.clone(), path.clone()); }
+            }
+            EventResult::Propagate
+        });
+    }
+    {
+        let (weak, rows) = (ui.as_weak(), found.clone());
+        ui.on_find_game(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(p) = rfd::FileDialog::new().add_filter("Game or Shortcut", &["exe", "lnk", "url"]).pick_file() {
+                identify_dropped(&ui, rows.clone(), p);
+            }
+        });
+    }
+    {
+        let (weak, shared, store) = (ui.as_weak(), cfg.clone(), changed.clone());
+        ui.on_backup_changed(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut c = shared.borrow().clone();
+            let names = store.lock().unwrap().clone();
+            c.games.retain(|g| names.contains(&g.name));
+            run(&ui, move || engine::backup_all(&c));
+        });
+    }
+    // Look for changed saves at start and then once a minute while the library is open.
+    check_changes(ui.as_weak(), cfg.borrow().clone(), changed.clone());
+    let _alert_timer = slint::Timer::default();
+    {
+        let (weak, shared, store) = (ui.as_weak(), cfg.clone(), changed.clone());
+        _alert_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(60), move || {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_page() == 0 && !ui.get_busy() { check_changes(weak.clone(), shared.borrow().clone(), store.clone()); }
+            }
+        });
+    }
     ui.show()?;
     slint::run_event_loop_until_quit()?;
     Ok(())
