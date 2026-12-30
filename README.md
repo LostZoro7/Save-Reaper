@@ -2,13 +2,14 @@
 
 Quiet, versioned save backups for your PC games.
 
-> Screenshot: ![Save-Reaper](https://iili.io/oRTMFEl.png)
+> Screenshot: ![Save-Reaper](https://iili.io/w3vriY8j.png)
 
 ## What it does
 
 - Backs up each game's save files into timestamped zip versions and skips the backup when nothing changed.
 - Restores any version. It saves your current files first, so a restore can be undone.
 - **Scan this PC** finds saves for thousands of games using the community Ludusavi manifest.
+- **Drag and drop a game.** Drop a game's `.exe`, a shortcut (`.lnk` or `.url`) or its install folder onto the window. Save Reaper finds the game and looks up two kinds of save locations: the normal one for purchased games, and the emulator/pirated one.
 - Optional automatic backups every few minutes, hours or days, run by Windows Task Scheduler, so the app can stay closed.
 - Optional tray icon. Choose whether the close button asks, keeps it running, or quits.
 - Delete any single backup, back up or remove several games at once.
@@ -44,7 +45,7 @@ Windows may show a SmartScreen warning because the exe is not code-signed. Choos
 
 GPL-3.0. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Save location data comes from the [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest),
+Only the legit games save location data comes from the [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest),
 which is compiled from [PCGamingWiki](https://www.pcgamingwiki.com) (CC BY-NC-SA 3.0).
 Built with [Slint](https://slint.dev).
 
