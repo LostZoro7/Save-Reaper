@@ -12,8 +12,9 @@ Quiet, versioned save backups for your PC games.
 - **Drag and drop a game.** Drop a game's `.exe`, a shortcut (`.lnk` or `.url`) or its install folder onto the window. Save Reaper finds the game and looks up two kinds of save locations: the normal one for purchased games, and the emulator/pirated one.
 - Optional automatic backups every few minutes, hours or days, run by Windows Task Scheduler, so the app can stay closed.
 - Optional tray icon. Choose whether the close button asks, keeps it running, or quits.
+- Optional Start with windows on/off switch in Settings. When it's on, Windows starts Save Reaper at sign-in.
 - Delete any single backup, back up or remove several games at once.
-- Fully portable: your games list (`data\`) and backups (`backups\`) live next to the exe.
+- Fully portable: your games list (`data\`) and backups (`Backups\`) live next to the exe.
 
 ## Download
 
