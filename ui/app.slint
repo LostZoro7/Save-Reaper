@@ -202,6 +202,8 @@ export component App inherits Window {
     in-out property <string> edit-x2;
     in-out property <string> edit-x3;
     in-out property <length> list-scroll;
+    in-out property <bool> autostart;
+    callback apply-autostart();
     in property <int> found-selected;
     callback toggle-found(int);
     in property <string> alert-text;
@@ -488,6 +490,17 @@ export component App inherits Window {
                         Chip { text: "Keep Running"; active: root.close-mode == 1; clicked => { root.close-mode = 1; root.apply-tray(); } }
                         Chip { text: "Quit"; active: root.close-mode == 2; clicked => { root.close-mode = 2; root.apply-tray(); } }
                         Rectangle { }
+                    }
+                }
+                Panel {
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: "Start With Windows"; color: #eef0f1; font-size: 14px; font-weight: 700; }
+                            Text { text: "Starts Save Reaper when you sign in. It stays in the tray if the tray icon is on, otherwise it starts minimized."; color: #8f979c; font-size: 12px; wrap: word-wrap; }
+                        }
+                        Switch { on <=> root.autostart; toggled(v) => { root.apply-autostart(); } }
                     }
                 }
                 Rectangle { vertical-stretch: 1; }
