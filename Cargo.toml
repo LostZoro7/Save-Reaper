@@ -1,8 +1,8 @@
 [package]
 name = "save-reaper"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
-description = "Versioned backups for PC game saves"
+description = "Quiet, versioned save backups for your PC games"
 license = "GPL-3.0-only"
 repository = "https://github.com/LostZoro7/SaveReaper"
 
