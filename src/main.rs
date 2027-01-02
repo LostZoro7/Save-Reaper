@@ -343,6 +343,9 @@ fn main() -> engine::Res<()> {
         ui.set_dest(c.dest.clone().into());
         ui.set_sort_key(c.sort_key);
         ui.set_sort_desc(c.sort_desc);
+        // Keep the startup entry pointing at the current exe if the app was moved.
+        ui.set_autostart(schedule::autostart_enabled());
+        if ui.get_autostart() { let _ = schedule::set_autostart(true); }
         ui.set_keep(c.keep as i32);
         ui.set_unit(if c.every == 0 { 0 } else if c.minutes { 3 } else if c.days { 2 } else { 1 });
         ui.set_every(c.every.max(1) as i32);
@@ -688,6 +691,18 @@ fn main() -> engine::Res<()> {
         ui.set_page(1);
         refresh(&ui, &c);
     });
+    on!(on_apply_autostart, |ui, _cfg| {
+        let on = ui.get_autostart();
+        let message = match schedule::set_autostart(on) {
+            Ok(()) if on => "Save Reaper will start with Windows.".to_string(),
+            Ok(()) => "Save Reaper will not start with Windows.".to_string(),
+            Err(e) => {
+                ui.set_autostart(!on);
+                format!("Could not change Start With Windows: {e}")
+            }
+        };
+        ui.set_status(message.into());
+    });
     on!(on_backup_one, |ui, cfg| {
         let c = cfg.borrow().clone();
         let Some(g) = c.games.get(ui.get_game() as usize).cloned() else { return };
@@ -799,7 +814,12 @@ fn main() -> engine::Res<()> {
             }
         });
     }
-    ui.show()?;
+    // Started by Windows: stay in the tray when there is a tray icon, otherwise start minimized.
+    let startup = std::env::args().any(|a| a == "--startup");
+    if !(startup && close_mode.get() != 2) {
+        ui.show()?;
+        if startup { ui.window().set_minimized(true); }
+    }
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
